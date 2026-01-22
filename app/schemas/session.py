@@ -57,6 +57,10 @@ class MessageListResponse(BaseModel):
     messages: list[MessageInfo]
 
 
+class PolicyResponse(BaseModel):
+    policy: dict[str, Any]
+
+
 class InterruptResponse(BaseModel):
     success: bool
     message: Optional[str] = None

@@ -9,29 +9,30 @@ from app.schemas.session import (
     CreateSessionRequest,
     CreateSessionResponse,
     MessageListResponse,
+    PolicyResponse,
     SessionListResponse,
     UpdateSessionRequest,
     UpdateSessionResponse,
 )
-from app.services.session_service import create_session
+from app.services.session_service import create_session, resolve_policy
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
 @router.post("/api/sessions", response_model=CreateSessionResponse)
-async def create_session_route(request: Request, payload: CreateSessionRequest):
+async def create_session_route(request: Request, _payload: CreateSessionRequest):
     api_key = await require_api_key(request)
     store = get_store()
     try:
-        session_id = await create_session(store, api_key["id"], payload.model_dump())
+        session_id = await create_session(store, api_key)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     logger.info(
         "Session created id=%s api_key_id=%s cwd=%s",
         session_id,
         api_key["id"],
-        payload.cwd or settings.CWD,
+        settings.WORKSPACE or settings.CWD,
     )
     return {"session_id": session_id}
 
@@ -43,6 +44,13 @@ async def list_sessions(request: Request):
     sessions = await store.list_sessions(api_key["id"], include_deleted=False)
     logger.info("Sessions listed api_key_id=%s count=%d", api_key["id"], len(sessions))
     return {"sessions": sessions}
+
+
+@router.get("/api/policy", response_model=PolicyResponse)
+async def get_policy(request: Request):
+    api_key = await require_api_key(request)
+    policy = resolve_policy(api_key.get("policy"))
+    return {"policy": policy}
 
 
 @router.patch("/api/sessions/{session_id}", response_model=UpdateSessionResponse)

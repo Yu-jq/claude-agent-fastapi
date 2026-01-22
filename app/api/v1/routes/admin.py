@@ -10,8 +10,10 @@ from app.schemas.admin import (
     ApiKeyCreateRequest,
     ApiKeyCreateResponse,
     ApiKeyListResponse,
+    ApiKeyUpdateRequest,
 )
 from app.schemas.session import AdminSessionListResponse, MessageListResponse
+from app.services.session_service import default_policy
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -42,6 +44,13 @@ async def admin_create_api_key(
     require_admin(request)
     store = get_store()
     expires_at = payload.expires_at.strip() if payload and payload.expires_at else ""
+    policy = (
+        payload.policy.model_dump(exclude_none=True)
+        if payload and payload.policy is not None
+        else None
+    )
+    if policy is None:
+        policy = default_policy()
     if expires_at:
         normalized = expires_at.replace("Z", "+00:00")
         try:
@@ -52,9 +61,15 @@ async def admin_create_api_key(
             raise HTTPException(status_code=400, detail="expires_at must include timezone")
         if parsed <= datetime.now(timezone.utc):
             raise HTTPException(status_code=400, detail="expires_at must be in the future")
-        created = await store.create_api_key(expires_at=parsed.astimezone(timezone.utc).isoformat())
+        created = await store.create_api_key(
+            expires_at=parsed.astimezone(timezone.utc).isoformat(),
+            policy=policy,
+        )
     else:
-        created = await store.create_api_key(expires_days=settings.API_KEY_EXPIRE_DAYS)
+        created = await store.create_api_key(
+            expires_days=settings.API_KEY_EXPIRE_DAYS,
+            policy=policy,
+        )
     logger.info("Admin created api key id=%s", created["id"])
     return created
 
@@ -66,6 +81,18 @@ async def admin_list_api_keys(request: Request):
     api_keys = await store.list_api_keys()
     logger.info("Admin listed api keys count=%d", len(api_keys))
     return {"api_keys": api_keys}
+
+
+@router.patch("/api/admin/apikeys/{api_key_id}")
+async def admin_update_api_key_policy(
+    request: Request, api_key_id: str, payload: ApiKeyUpdateRequest
+):
+    require_admin(request)
+    store = get_store()
+    policy = payload.policy.model_dump(exclude_none=True)
+    await store.update_api_key_policy(api_key_id, policy)
+    logger.info("Admin updated api key policy id=%s", api_key_id)
+    return {"success": True}
 
 
 @router.post("/api/admin/apikeys/{api_key_id}/revoke")

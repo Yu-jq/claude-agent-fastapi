@@ -1,0 +1,13 @@
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+.env
+
+# Log
+logs/*
+
+# Data
+data/*

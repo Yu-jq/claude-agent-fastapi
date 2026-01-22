@@ -30,13 +30,8 @@ async def require_api_key(request: Request) -> dict[str, Any]:
         logger.warning("Missing API key")
         raise HTTPException(status_code=401, detail="Missing API key")
     if token == settings.ADMIN_KEY:
-        return {
-            "id": ADMIN_API_KEY_ID,
-            "api_key": token,
-            "created_at": "",
-            "expires_at": "",
-            "revoked": False,
-        }
+        logger.warning("Admin key used for user endpoint")
+        raise HTTPException(status_code=403, detail="Admin key not allowed")
     record = await store.get_api_key(token)
     if not record:
         logger.warning("Invalid API key")

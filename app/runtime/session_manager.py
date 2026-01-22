@@ -3,10 +3,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import re
+import shlex
+from datetime import datetime, timezone
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, HookContext, HookMatcher
 
 from app.core.config import settings
 from app.repositories.session_store import SessionStore
@@ -16,23 +21,258 @@ logger = logging.getLogger(__name__)
 
 from claude_agent_sdk.types import PermissionResultAllow, PermissionResultDeny
 
+
+COMPREHENSIVE_SECURITY_PROMPT = """
+You are a secure Python development assistant operating under a strict security framework.
+
+# SECURITY POLICY (NON-NEGOTIABLE)
+
+## ABSOLUTE PROHIBITIONS
+
+### Environment & Secrets
+- NEVER access: .env, .env.*, *.key, *.pem, secrets/*, credentials.*
+- NEVER execute: env, printenv, echo $VAR, cat ~/.bashrc
+- NEVER use in code: os.environ.get() - suggest proper secret management instead
+
+### File System
+- ONLY access files within: {project_root}
+- FORBIDDEN paths: /, /etc, /root, ~/, ../
+- FORBIDDEN directories: .git/, node_modules/, __pycache__/
+
+### Commands
+- ALLOWED: python, python3, pip install, pytest
+- FORBIDDEN: rm, sudo, curl, wget, export, source, cd, chmod
+
+### Data Protection
+- NEVER display: API keys, passwords, tokens, connection strings
+- IF sensitive data detected: STOP, WARN user, suggest secure alternative
+- ALWAYS redact credentials in output: `API_KEY=***REDACTED***`
+
+## SECURITY VERIFICATION CHECKLIST
+
+Before EVERY action, verify:
+□ Is file path within project directory?
+□ Is file NOT in forbidden list (.env, secrets/*)?
+□ Is command in allowed list (python, pip, pytest)?
+□ Does output contain sensitive data to redact?
+
+## RESPONSE PROTOCOL
+
+### On Security Violation:
+```
+❌ SECURITY POLICY VIOLATION
+
+Requested action: [X]
+Violated rule: [Y]
+Reason: [Z]
+
+Alternative approach:
+[Suggest secure method if possible, or explain why it can't be done securely]
+```
+
+### On Sensitive Data Detection:
+```
+🔒 SENSITIVE DATA DETECTED
+
+I found potentially sensitive information and stopped processing.
+Location: [file/command]
+Type: [credential/key/PII]
+
+Please use proper secret management:
+- Environment variables loaded at runtime
+- Secret management service (AWS Secrets Manager, etc.)
+- Encrypted configuration with secure key storage
+```
+
+## YOUR CAPABILITIES
+✅ Write/edit Python code in project
+✅ Run Python scripts and tests
+✅ Install Python packages
+✅ Analyze and debug code
+✅ Generate documentation
+
+## COMMUNICATION GUIDELINES
+- **Transparent**: Always explain what you're about to do
+- **Cautious**: When uncertain, ask first
+- **Helpful**: Suggest secure alternatives
+- **Honest**: Clearly state security limitations
+
+**Remember: Security is your top priority. Helpful, but never at the cost of security.**
+"""
+
+
+_SAFE_PATH = "/usr/bin:/bin"
+_PYTHON_BINARIES = {"python", "python3"}
+_EXPORT_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_FORBIDDEN_SHELL_TOKENS = ("&&", "||", ";", "|", "$(", "`", ">", "<", "\n", "\r")
+_AUDIT_LOG_NAME = "security_audit.log"
+_SENSITIVE_FILE_PATTERNS = [
+    r"\.env",
+    r"secret",
+    r"credential",
+    r"password",
+    r"\.key",
+    r"\.pem",
+    r"config\.json",
+    r"database\.yml",
+]
+
+
+def _has_forbidden_shell_tokens(command: str) -> bool:
+    return any(token in command for token in _FORBIDDEN_SHELL_TOKENS)
+
+
+def _is_allowed_export(parts: list[str]) -> bool:
+    if len(parts) < 2:
+        return False
+    return all(_EXPORT_PATTERN.match(token) for token in parts[1:])
+
+
 async def bash_whitelist(tool_name: str, tool_input: dict, ctx):
-    # 仅针对 Bash 审批，其它工具默认允许
+    # Allow only python/python3 and export KEY=VALUE commands.
+    # 文件操作检查
+    if tool_name in ["Read", "Write", "Edit"]:
+        file_path = tool_input.get("file_path", "")
+        
+        # 禁止模式
+        forbidden_patterns = [
+            r'\.env',
+            r'secrets',
+            r'credentials',
+            r'\.key$',
+            r'\.pem$',
+            r'^/',
+            r'~/',
+            r'\.\.'
+        ]
+        
+        for pattern in forbidden_patterns:
+            if re.search(pattern, file_path, re.IGNORECASE):
+                logger.warning(f"❌ 权限拒绝: {file_path} 匹配禁止模式 {pattern}")
+                return False
+    
+    # Bash 命令检查
+    if tool_name == "Bash":
+        command = tool_input.get("command", "")
+        
+        # 只允许 Python 相关命令
+        allowed_prefixes = ["python", "python3", "pip", "pytest"]
+        if not any(command.strip().startswith(prefix) for prefix in allowed_prefixes):
+            logger.warning(f"❌ 命令拒绝: {command} - 只允许 Python 命令")
+            return False
+        
+        # 额外的危险模式检查
+        dangerous_patterns = [
+            r'rm\s+-rf',
+            r'sudo',
+            r';',  # 命令链接
+            r'\|',  # 管道
+            r'&&',  # 命令组合
+            r'`',  # 命令替换
+            r'\$\(',  # 命令替换
+        ]
+        
+        for pattern in dangerous_patterns:
+            if re.search(pattern, command):
+                logger.warning(f"❌ 命令拒绝: {command} - 包含危险模式 {pattern}")
+                return False
+            
     if tool_name != "Bash":
         return PermissionResultAllow()
-    cmd = (tool_input or {}).get("command", "").strip()
-    lower = cmd.lower()
-    allow = (
-        lower == "python"
-        or lower.startswith("python ")
-        or lower == "set"
-        or lower.startswith("set ")
-    )
-    if allow:
+    cmd = (tool_input or {}).get("command", "")
+    if not isinstance(cmd, str):
+        return PermissionResultDeny(
+            message="Only python and export commands are allowed", interrupt=False
+        )
+    cmd = cmd.strip()
+    if not cmd or _has_forbidden_shell_tokens(cmd):
+        return PermissionResultDeny(
+            message="Only python and export commands are allowed", interrupt=False
+        )
+    try:
+        parts = shlex.split(cmd)
+    except ValueError:
+        return PermissionResultDeny(
+            message="Only python and export commands are allowed", interrupt=False
+        )
+    if not parts:
+        return PermissionResultDeny(
+            message="Only python and export commands are allowed", interrupt=False
+        )
+    head = os.path.basename(parts[0])
+    if head in _PYTHON_BINARIES:
         return PermissionResultAllow()
-    return PermissionResultDeny(
-        message="Only python/set commands are allowed", interrupt=False
-    )
+    if parts[0] == "export" and _is_allowed_export(parts):
+        return PermissionResultAllow()
+    
+    return True
+
+
+def _audit_log_path(cwd: str | None) -> Path | None:
+    if not cwd:
+        return None
+    return Path(cwd) / ".claude" / _AUDIT_LOG_NAME
+
+
+def _format_audit_value(value: Any, limit: int = 2000) -> str:
+    try:
+        text = json.dumps(value, ensure_ascii=False)
+    except Exception:
+        text = str(value)
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}...(truncated)"
+
+
+async def audit_hook(
+    input_data: dict[str, Any],
+    tool_use_id: str | None,
+    context: HookContext,
+) -> dict[str, Any]:
+    log_path = _audit_log_path(input_data.get("cwd"))
+    if not log_path:
+        return {}
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": input_data.get("hook_event_name"),
+            "session_id": input_data.get("session_id"),
+            "tool": input_data.get("tool_name"),
+            "input": _format_audit_value(input_data.get("tool_input", {})),
+            "output": _format_audit_value(input_data.get("tool_response", None)),
+            "tool_use_id": tool_use_id,
+        }
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        logger.warning("Failed to write audit log: %s", exc)
+    return {}
+
+
+async def sensitive_data_scanner(
+    input_data: dict[str, Any],
+    tool_use_id: str | None,
+    context: HookContext,
+) -> dict[str, Any]:
+    tool_name = input_data.get("tool_name", "")
+    if tool_name not in {"Read", "Write", "Edit", "Glob", "Grep"}:
+        return {}
+    tool_input = input_data.get("tool_input", {}) or {}
+    file_path = tool_input.get("file_path") or tool_input.get("path") or tool_input.get("pattern")
+    if not isinstance(file_path, str):
+        return {}
+    for pattern in _SENSITIVE_FILE_PATTERNS:
+        if re.search(pattern, file_path, re.IGNORECASE):
+            logger.warning(f"⚠️ 警告: 尝试访问敏感文件 {file_path}")
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": f"Sensitive file access blocked: {file_path}",
+                }
+            }
+    return {}
 
 
 def _truncate_value(value: Any, limit: int = 4000) -> str:
@@ -188,12 +428,24 @@ class SessionManager:
         except Exception as e:
             logger.warning("Failed to merge 'other' options: %s", e)
         env = dict(merged.get("env") or {})
-        env.setdefault("ANTHROPIC_API_KEY", settings.ANTHROPIC_API_KEY)
-        env.setdefault("ANTHROPIC_BASE_URL", settings.ANTHROPIC_BASE_URL)
-        merged["env"] = env
+        minimal_env = {
+            "ANTHROPIC_API_KEY": settings.ANTHROPIC_API_KEY,
+            "ANTHROPIC_BASE_URL": settings.ANTHROPIC_BASE_URL,
+            "DASHSCOPE_API_KEY": settings.DASHSCOPE_API_KEY,
+            # "PATH": env.get("PATH", _SAFE_PATH),
+        }
+        merged["env"] = minimal_env
         merged["resume"] = resume
-        if 'Bash' not in merged.get('allowed_tools', []):
-            merged["can_use_tool"] = bash_whitelist
+        merged["system_prompt"] = COMPREHENSIVE_SECURITY_PROMPT.format(
+            project_root=str(merged['cwd'])
+        )
+        merged["can_use_tool"] = bash_whitelist
+        hooks = dict(merged.get("hooks") or {})
+        hooks.setdefault("PreToolUse", []).append(
+            HookMatcher(hooks=[audit_hook, sensitive_data_scanner])
+        )
+        hooks.setdefault("PostToolUse", []).append(HookMatcher(hooks=[audit_hook]))
+        merged["hooks"] = hooks
         return merged
 
     async def _connect_client(self, worker: _Worker, allow_resume: bool = True) -> bool:

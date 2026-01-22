@@ -4,6 +4,7 @@ from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
+    WORKSPACE: str = ""
     CWD: str = ""
     HOST: str = "0.0.0.0"
     PORT: int = 8000
@@ -23,6 +24,6 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
-cwd_path = Path(settings.CWD)
-if not cwd_path.exists():
-    raise ValueError(f"Working directory does not exist: {settings.CWD}")
+workspace_root = Path(settings.WORKSPACE or settings.CWD)
+if not workspace_root.exists():
+    raise ValueError(f"Workspace directory does not exist: {workspace_root}")
